@@ -11,7 +11,7 @@ export function parseVNTHeaderFast(buffer) {
       (buffer[8] << 24) | (buffer[9] << 16) | (buffer[10] << 8) | buffer[11],
     isDataPacket:
       buffer[1] === 4 &&
-      (buffer[2] === 1 || buffer[2] === 2 || buffer[2] === 3),
+      (buffer[2] === 4 || buffer[2] === 5 || buffer[2] === 201),
     isControlPacket: buffer[1] === 3,
     isServicePacket: buffer[1] === 1,
   };
@@ -44,7 +44,7 @@ export function createFastResponse(
   buffer[0] = 2; // Version
   buffer[1] = protocol;
   buffer[2] = transport;
-  buffer[3] = 0xf0; // MAX_TTL
+  buffer[3] = 0xff; // source_ttl/ttl 都为 15，ttl=0 会被客户端当过期包丢弃
 
   // 设置源和目标地址
   buffer[4] = (source >> 24) & 0xff;

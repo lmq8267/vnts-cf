@@ -19,6 +19,7 @@ import {
   randomU64String,
   generateRsaKeyPair,
   RsaCipher,
+  Finger,
 } from "./crypto.js";
 import { logger } from "./logger.js";
 
@@ -107,7 +108,7 @@ export class PacketHandler {
         return await this.handleServerPacket(context, packet, addr, tcpSender);
       } else {
         // logger.debug(`路由到客户端包处理函数`);
-        return await this.handleClientPacket(context, packet, addr);
+        return await this.handleClientPacket(context, packet, addr, tcpSender);
       }
     } catch (error) {
       logger.error(`数据包处理错误:`, error);
@@ -258,7 +259,9 @@ export class PacketHandler {
 
       // 同时更新 connectionInfos 中的连接信息（用于健康监控）
       if (this.connectionInfos) {
-        const connectionInfo = this.connectionInfos.get(virtualIp);
+        // connectionInfos 是以 clientId 为键的，用 context.clientId 查，
+        // 之前用虚拟 IP 查永远不会命中。
+        const connectionInfo = this.connectionInfos.get(context.clientId);
         if (connectionInfo) {
           connectionInfo.p2p_list = statusInfo.p2p_list || [];
           connectionInfo.up_stream = statusInfo.up_stream || 0;
@@ -268,10 +271,9 @@ export class PacketHandler {
         }
       }
 
-      // 客户端状态变化，立即保存到存储
-      if (this.relayRoom) {
-        await this.relayRoom.syncSaveAppCache();
-      }
+      // 状态信息（上下行速率、NAT 类型）只用于 /room 的实时展示，
+      // 客户端会周期性上报。这里不再每次都序列化整个缓存写 DO 存储，
+      // 否则会快速消耗 Durable Object 的免费写入额度；定时 Alarm 仍会兜底保存。
 
       // logger.debug(`[客户端状态] 成功更新客户端 ${this.formatIp(virtualIp)} 状态信息`);
       return null;
@@ -427,7 +429,7 @@ export class PacketHandler {
       }
 
       // 解析广播包
-      const broadcastData = packet.payload;
+      const broadcastData = packet.payload();
       const broadcastPacket = this.parseBroadcastPacket(broadcastData);
 
       if (!broadcastPacket) {
@@ -439,24 +441,28 @@ export class PacketHandler {
       const excludeAddresses = broadcastPacket.addresses;
       const actualData = broadcastPacket.data;
 
-      // 创建新的数据包用于广播
-      const broadcastNetPacket = NetPacket.new(actualData.length);
-      broadcastNetPacket.set_protocol(PROTOCOL.IPTURN);
-      broadcastNetPacket.set_transport_protocol(
-        IP_TURN_TRANSPORT_PROTOCOL.Ipv4
-      );
-      broadcastNetPacket.set_source(packet.source);
-      broadcastNetPacket.set_destination(packet.destination);
-      broadcastNetPacket.first_set_ttl(15);
+      // BroadcastPacket 的 data 就是原始完整 VNT 包，直接解析后转发。
+      // 不能再套一层 transport=201，否则客户端会当作未知广播包装包忽略掉。
+      const innerPacket = NetPacket.parse(actualData);
+      if (
+        !innerPacket ||
+        innerPacket.protocol !== PROTOCOL.IPTURN ||
+        innerPacket.transportProtocol !== IP_TURN_TRANSPORT_PROTOCOL.Ipv4
+      ) {
+        logger.warn("[广播包-解析失败] 内层不是 IPv4 数据包");
+        return null;
+      }
 
-      // 设置实际数据
-      const payload = broadcastNetPacket.payload_mut();
-      payload.set(actualData);
+      // 服务端转发前递减内层 TTL；TTL 为 0 的包不再转发
+      if ((innerPacket.ttl & 0x0f) === 0) {
+        return null;
+      }
+      innerPacket.incr_ttl();
 
       // 执行选择性广播
       return await this.selectiveBroadcast(
         context.link_context,
-        broadcastNetPacket,
+        innerPacket,
         excludeAddresses
       );
     } catch (error) {
@@ -555,7 +561,7 @@ export class PacketHandler {
     try {
       // 解析 IPv4 包
       // logger.debug(`开始处理IPv4数据包，来源: ${this.formatIp(source)}, 目标: ${this.formatIp(destination)}`);
-      const ipv4Data = packet.payload;
+      const ipv4Data = packet.payload();
       const ipv4Packet = this.parseIpv4Packet(ipv4Data);
 
       if (!ipv4Packet) {
@@ -654,27 +660,27 @@ export class PacketHandler {
   // 转发 IP 包到目标客户端
   async forwardIpPacket(context, packet, destination) {
     // logger.debug(`[IP转发-开始] 开始转发IP包到目标: ${this.formatIp(destination)}`);
-    // 查找目标客户端
-    const targetClient = context.link_context.clients.get(
-      destination.toString()
-    );
+    const networkInfo = context.link_context?.network_info;
+    if (!networkInfo) {
+      return null;
+    }
 
-    if (!targetClient || !targetClient.online) {
+    // 目标客户端按虚拟 IP 查找，ClientInfo 的字段名是 tcp_sender
+    const targetClient = networkInfo.clients.get(destination);
+    if (!targetClient || !targetClient.online || !targetClient.tcp_sender) {
       // logger.warn(`[IP转发-警告] 目标客户端 ${this.formatIp(destination)} 不在线或不存在`);
       return null;
     }
 
-    // logger.debug(`[IP转发-客户端] 找到目标客户端，连接类型: ${targetClient.tcpSender ? "TCP" : "UDP"}`);
-    // 转发到目标客户端
-    if (targetClient.tcpSender) {
-      // logger.debug(`[IP转发-TCP] 通过TCP连接转发数据包`);
-      await targetClient.tcpSender.send(packet.buffer);
-    } else {
-      // UDP 转发
-      // logger.debug(`[IP转发-UDP] 通过UDP转发数据包到: ${JSON.stringify(targetClient.address)}`);
-      await this.udp.send(packet.buffer, targetClient.address);
+    try {
+      await targetClient.tcp_sender.send(packet.buffer());
+    } catch (error) {
+      logger.error(
+        `[IP转发-失败] 发送到 ${this.formatIp(destination)} 失败: ${error.message}`,
+        error
+      );
+      targetClient.online = false;
     }
-    // logger.info(`[IP转发-完成] 数据包已成功转发到 ${this.formatIp(destination)}`);
 
     return null;
   }
@@ -1059,7 +1065,7 @@ export class PacketHandler {
       const allowIpChange = registrationReq.allow_ip_change || false;
       // 创建或获取网络信息
       // logger.debug(`[注册-网络] 创建或获取网络信息，Token: ${registrationReq.token}`);
-      const networkInfo = this.getOrCreateNetworkInfo(
+      networkInfo = this.getOrCreateNetworkInfo(
         registrationReq.token,
         requestedIp
       );
@@ -1133,6 +1139,12 @@ export class PacketHandler {
 
       // 添加到网络
       // logger.debug(`[注册-网络] 添加客户端到网络，当前网络版本: ${networkInfo.epoch}`);
+      // 同一设备换了 IP 时清掉旧条目，避免 clients 里留下同 device_id 的幽灵设备
+      for (const [ip, existing] of networkInfo.clients) {
+        if (existing.device_id === deviceId && ip !== virtualIp) {
+          networkInfo.clients.delete(ip);
+        }
+      }
       networkInfo.epoch += 1;
       networkInfo.clients.set(virtualIp, clientInfo);
       // 网络结构变化，立即保存到存储
@@ -1152,7 +1164,13 @@ export class PacketHandler {
       };
 
       // 设置客户端的公网地址信息（用于路由表）
-      networkInfo.public_ip = this.parseIpv4(addr.ip || "0.0.0.0");
+      // cf-connecting-ip 在手机流量/部分宽带上可能是 IPv6。
+      // 旧代码直接按 IPv4 解析会得到 0；这里按地址族分别记录。
+      // 注意：当前 vnt 客户端注册响应只读取 public_ip/public_port，
+      // public_ipv6 属于协议字段补全，暂不会改变客户端的 P2P 行为。
+      const publicAddr = this.parseClientPublicAddress(addr.ip);
+      networkInfo.public_ip = publicAddr.ipv4;
+      networkInfo.public_ipv6 = publicAddr.ipv6;
       networkInfo.public_port = addr.port || 0;
 
       // 创建注册响应
@@ -1175,7 +1193,7 @@ export class PacketHandler {
         addr,
         packet.source,
         "REGISTRATION_FAILED",
-        networkInfo.gateway
+        networkInfo ? networkInfo.gateway : gateway
       );
     }
   }
@@ -1279,7 +1297,7 @@ export class PacketHandler {
     return null;
   }
 
-  async handleClientPacket(context, packet, addr) {
+  async handleClientPacket(context, packet, addr, tcpSender = null) {
     if (!context.link_context) {
       // 处理服务协议
       if (packet.protocol === PROTOCOL.SERVICE) {
@@ -1290,7 +1308,7 @@ export class PacketHandler {
             return await this.handleHandshake(packet, addr);
           case TRANSPORT_PROTOCOL.RegistrationRequest:
             // logger.info(`[客户端包-注册] 处理注册请求`);
-            return await this.handleRegistration(context, packet, addr, null);
+            return await this.handleRegistration(context, packet, addr, tcpSender);
           default:
             // logger.debug(`[客户端包-SERVICE] 跳过未知的传输协议: ${packet.transportProtocol}`);
             break;
@@ -1479,6 +1497,36 @@ export class PacketHandler {
     return response;
   }
 
+  // 设备列表下发模式：
+  // all（默认）= 下发同 token 的所有设备；gateway = 只下发网关。
+  // 客户端会给设备列表里每个在线 peer 每 3 秒发一次心跳，N 个设备会产生
+  // O(N²) 条中继消息；纯中继、设备较多的组网可设为 gateway 以大幅降低
+  // Durable Object 的请求数（代价是客户端上看不到其他设备列表）。
+  shouldAdvertisePeers() {
+    const mode = (this.env.PEER_LIST_MODE || "all").toLowerCase();
+    return mode !== "gateway" && mode !== "none";
+  }
+
+  buildPeerInfoList(networkInfo, excludeVirtualIp) {
+    if (!this.shouldAdvertisePeers()) {
+      return [];
+    }
+    return Array.from(networkInfo.clients.values())
+      .filter(
+        (client) =>
+          client.virtual_ip !== 0 &&
+          client.virtual_ip !== excludeVirtualIp
+      )
+      .map((client) => ({
+        name: client.name,
+        virtual_ip: client.virtual_ip,
+        device_status: client.online ? 0 : 1,
+        client_secret: client.client_secret,
+        client_secret_hash: client.client_secret_hash,
+        wireguard: client.wireguard || false,
+      }));
+  }
+
   createRegistrationResponse(virtualIp, networkInfo, clientInfo) {
     // logger.info(`[注册响应-开始] 创建注册响应包，客户端IP: ${this.formatIp(virtualIp)}`);
     // logger.debug(`[注册响应-网络] 当前网络客户端数量: ${networkInfo.clients.size}`);
@@ -1498,19 +1546,8 @@ export class PacketHandler {
     };
     // logger.debug(`[注册响应-网关] 网关信息创建完成，IP: ${this.formatIp(networkInfo.gateway)}`);
 
-    // 客户端信息列表（排除本机）
-    const clientInfoList = Array.from(networkInfo.clients.values())
-      .filter(
-        (client) => client.virtual_ip !== 0 && client.virtual_ip !== virtualIp
-      )
-      .map((client) => ({
-        name: client.name,
-        virtual_ip: client.virtual_ip,
-        device_status: client.online ? 0 : 1,
-        client_secret: client.client_secret, // 保留原始值
-        client_secret_hash: client.client_secret_hash, // 保留原始值
-        wireguard: client.wireguard || false,
-      }));
+    // 客户端信息列表（排除本机；PEER_LIST_MODE=gateway 时为空）
+    const clientInfoList = this.buildPeerInfoList(networkInfo, virtualIp);
     // logger.debug(`[注册响应-客户端] 过滤后客户端数量: ${clientInfoList.length}`);
 
     // 将网关信息放在第一位
@@ -1523,9 +1560,9 @@ export class PacketHandler {
       virtual_broadcast: broadcast,
       epoch: networkInfo.epoch,
       device_info_list: deviceInfoList,
-      public_ip: networkInfo.public_ip,
-      public_port: networkInfo.public_port,
-      public_ipv6: new Uint8Array(0),
+      public_ip: networkInfo.public_ip || 0,
+      public_port: networkInfo.public_port || 0,
+      public_ipv6: networkInfo.public_ipv6 || new Uint8Array(0),
     };
     // logger.debug(`[注册响应-数据] 响应数据构建完成，epoch: ${networkInfo.epoch}`);
 
@@ -1597,7 +1634,8 @@ export class PacketHandler {
       data.epoch,
       data.device_info_list,
       data.public_ip,
-      data.public_port
+      data.public_port,
+      data.public_ipv6
     );
     // logger.debug(`[协议编码-注册] 注册响应编码完成，大小: ${result.length}字节`);
     return result;
@@ -1614,21 +1652,11 @@ export class PacketHandler {
   async handlePullDeviceList(context, packet) {
     const networkInfo = context.link_context.network_info;
 
-    // 获取所有客户端（排除请求者）
-    const clientInfoList = Array.from(networkInfo.clients.values())
-      .filter(
-        (client) =>
-          client.virtual_ip !== 0 &&
-          client.virtual_ip !== context.link_context.virtual_ip
-      )
-      .map((client) => ({
-        name: client.name,
-        virtual_ip: client.virtual_ip,
-        device_status: client.online ? 0 : 1,
-        client_secret: client.client_secret,
-        client_secret_hash: client.client_secret_hash,
-        wireguard: client.wireguard || false,
-      }));
+    // 获取所有客户端（排除请求者；PEER_LIST_MODE=gateway 时为空）
+    const clientInfoList = this.buildPeerInfoList(
+      networkInfo,
+      context.link_context.virtual_ip
+    );
     const requestingClient = networkInfo.clients.get(
       context.link_context.virtual_ip
     );
@@ -1711,6 +1739,97 @@ export class PacketHandler {
     return result;
   }
 
+  // 按地址族解析客户端公网地址：IPv4 返回 uint32，IPv6 返回 16 字节
+  parseClientPublicAddress(ipStr) {
+    if (!ipStr || typeof ipStr !== "string") {
+      return { ipv4: 0, ipv6: new Uint8Array(0) };
+    }
+    if (ipStr.includes(":")) {
+      return { ipv4: 0, ipv6: this.parseIpv6Bytes(ipStr) };
+    }
+    return { ipv4: this.parseIpv4(ipStr), ipv6: new Uint8Array(0) };
+  }
+
+  // 解析 IPv6 为 16 字节，支持 :: 压缩和末尾内嵌 IPv4（如 ::ffff:1.2.3.4）
+  parseIpv6Bytes(ipStr) {
+    if (!ipStr || typeof ipStr !== "string" || !ipStr.includes(":")) {
+      return new Uint8Array(0);
+    }
+
+    // 去掉 zone id（fe80::1%eth0）和可能的方括号
+    let addr = ipStr.split("%")[0].trim();
+    if (addr.startsWith("[") && addr.endsWith("]")) {
+      addr = addr.slice(1, -1);
+    }
+    if (addr === "") {
+      return new Uint8Array(0);
+    }
+
+    // 把末尾的 IPv4 段转成两个十六进制组
+    const lastColon = addr.lastIndexOf(":");
+    const tailPart = addr.slice(lastColon + 1);
+    if (tailPart.includes(".")) {
+      const v4 = tailPart.split(".").map(Number);
+      if (
+        v4.length !== 4 ||
+        v4.some((n) => !Number.isInteger(n) || n < 0 || n > 255)
+      ) {
+        return new Uint8Array(0);
+      }
+      const hi = (v4[0] << 8) | v4[1];
+      const lo = (v4[2] << 8) | v4[3];
+      addr =
+        addr.slice(0, lastColon + 1) +
+        hi.toString(16) +
+        ":" +
+        lo.toString(16);
+    }
+
+    const halves = addr.split("::");
+    if (halves.length > 2) {
+      return new Uint8Array(0);
+    }
+
+    const parseGroups = (part) => {
+      if (!part) return [];
+      const groups = [];
+      for (const group of part.split(":")) {
+        if (!/^[0-9a-fA-F]{1,4}$/.test(group)) {
+          return null;
+        }
+        groups.push(parseInt(group, 16));
+      }
+      return groups;
+    };
+
+    const head = parseGroups(halves[0]);
+    const tail = halves.length === 2 ? parseGroups(halves[1]) : [];
+    if (head === null || tail === null) {
+      return new Uint8Array(0);
+    }
+
+    let groups = head;
+    if (halves.length === 2) {
+      const zeros = 8 - head.length - tail.length;
+      // :: 至少要省略一个组，否则格式非法
+      if (zeros < 1) {
+        return new Uint8Array(0);
+      }
+      groups = head.concat(new Array(zeros).fill(0), tail);
+    }
+
+    if (groups.length !== 8) {
+      return new Uint8Array(0);
+    }
+
+    const bytes = new Uint8Array(16);
+    for (let i = 0; i < groups.length; i++) {
+      bytes[i * 2] = (groups[i] >> 8) & 0xff;
+      bytes[i * 2 + 1] = groups[i] & 0xff;
+    }
+    return bytes;
+  }
+
   isBroadcast(addr) {
     // 检查全局广播地址
     if (addr === 0xffffffff || addr === 0) {
@@ -1777,6 +1896,9 @@ export class PacketHandler {
       // logger.debug(`[网络信息-存储] 网络信息已缓存，Token: ${token}`);
     } else {
       networkInfo = this.cache.networks.get(token);
+      // 续期：getOrCreateNetworkInfo 平时只查 networks 这个普通 Map，
+      // 不会刷新 virtual_network 的 7 天过期时间，活跃网络也会被持久化缓存清掉。
+      this.cache.virtual_network.set(token, networkInfo);
     }
 
     this.currentNetworkInfo = networkInfo;
@@ -1834,6 +1956,12 @@ export class PacketHandler {
           continue;
         }
 
+        // 跳过广播地址，否则最后一个地址会分配给客户端但无法通信
+        if (ip === ipRangeEnd) {
+          // logger.debug(`[IP分配-跳过] 跳过广播地址: ${this.formatIp(ip)}`);
+          continue;
+        }
+
         // 跳过任何网段的.1地址
         const hostPart = ip & !netmask;
         if (hostPart === 1) {
@@ -1870,10 +1998,14 @@ export class PacketHandler {
 
       if (actualNetwork !== oldNetwork) {
         networkInfo.network = actualNetwork;
+        // 网关必须跟着网段一起改，否则会留下一个不在网段内的旧网关
+        networkInfo.gateway = actualNetwork | 1;
         logger.info(
           `[网段-更新] 网段已更新: ${this.formatIp(
             oldNetwork
-          )} -> ${this.formatIp(actualNetwork)}`
+          )} -> ${this.formatIp(actualNetwork)}，网关: ${this.formatIp(
+            networkInfo.gateway
+          )}`
         );
       }
     }

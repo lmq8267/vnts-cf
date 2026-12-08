@@ -30,10 +30,12 @@ export const TRANSPORT_PROTOCOL = {
   ErrorResponse: 10,
 };
 
+// IpTurn 的上层协议号（与 vnt 客户端 vnt/src/protocol/ip_turn_packet.rs 保持一致）
+// 注意：不是 1/2/3，1/2/3 是 SERVICE/CONTROL 的传输号，混用会导致 IP 包被误判。
 export const IP_TURN_TRANSPORT_PROTOCOL = {
-  Ipv4: 1,
-  WGIpv4: 2,
-  Ipv4Broadcast: 3,
+  Ipv4: 4,
+  WGIpv4: 5,
+  Ipv4Broadcast: 201,
 };
 
 // 错误消息常量 - 与vnts保持一致
@@ -68,6 +70,10 @@ export const ENCRYPTION_RESERVED = 16;
 export const MAGIC = 0x76774e54; // "vwtN" - VNT magic number
 
 // 新增：快速转发协议类型
+// 注意 transport 用 4（Ipv4），不是 SERVICE 的 1，写错会漏转发所有 IPv4 数据
 export const FAST_FORWARD_PROTOCOLS = {
-  IPTURN_IPV4: { protocol: 4, transport: 1 },
+  IPTURN_IPV4: {
+    protocol: PROTOCOL.IPTURN,
+    transport: IP_TURN_TRANSPORT_PROTOCOL.Ipv4,
+  },
 };

@@ -185,7 +185,14 @@ export class VntContext {
 
         // 获取客户端信息
         const clientInfo = clients.get(this.link_context.virtual_ip);
-        if (clientInfo) {
+        // 同一设备重连时，新连接会覆盖 clients 里的条目；旧连接随后触发 close 时
+        // 不能把新连接标记为离线，否则 /room 会显示假离线、选择性广播也会跳过它。
+        const isCurrentConnection =
+          !this.tcp_sender ||
+          !clientInfo ||
+          !clientInfo.tcp_sender ||
+          clientInfo.tcp_sender === this.tcp_sender;
+        if (clientInfo && isCurrentConnection) {
           // logger.debug(`[连接清理-客户端] 匹配到客户端: ${formatIp(this.link_context.virtual_ip)}`);
 
           // 更新客户端状态
@@ -212,10 +219,13 @@ export class VntContext {
         }
 
         // 插入 IP 会话记录，设置1天过期
-        cache.insert_ip_session(
-          [this.link_context.group, this.link_context.virtual_ip],
-          this.link_address
-        );
+        // 旧连接不登记，避免把已经被新连接占用的 IP 写进清理队列
+        if (isCurrentConnection) {
+          cache.insert_ip_session(
+            [this.link_context.group, this.link_context.virtual_ip],
+            this.link_address
+          );
+        }
       }
     }
     // logger.debug(`[连接清理-完成] 客户端连接资源清理完成`);

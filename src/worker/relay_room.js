@@ -1,7 +1,11 @@
 import { NetPacket } from "./core/packet.js";
 import { VntContext } from "./core/context.js";
 import { PacketHandler } from "./core/handler.js";
-import { PROTOCOL, TRANSPORT_PROTOCOL } from "./core/constants.js";
+import {
+  PROTOCOL,
+  TRANSPORT_PROTOCOL,
+  IP_TURN_TRANSPORT_PROTOCOL,
+} from "./core/constants.js";
 import { parseVNTHeaderFast } from "./utils/fast_parser.js";
 import { logger, setPendingStorage } from "./core/logger.js";
 
@@ -13,6 +17,8 @@ export class RelayRoom {
       globalThis.RelayRoomInstance = this;
     }
     this.connections = new Map();
+    // WebSocket -> clientId，避免按 IP 转发时每次遍历 connections
+    this.wsToClientId = new WeakMap();
     this.contexts = new Map();
     this.p2p_connections = new Map();
     this.connection_last_update = new Map();
@@ -159,6 +165,8 @@ export class RelayRoom {
       }
 
       // 替换 PacketHandler 中的缓存
+      // 旧缓存是构造时临时创建的，恢复后不再使用，停掉它内部的清理定时器
+      this.packetHandler.cache.destroy();
       this.packetHandler.cache = restoredCache;
       restoredCache.relayRoom = this;
       // 恢复 networks 引用（这是在 handler.js 中使用的快捷引用）
@@ -187,6 +195,19 @@ export class RelayRoom {
               virtualIp,
               clientInfo,
             ] of networkInfo.clients.entries()) {
+              // DO 重新实例化时所有 WebSocket 都已断开，恢复出来的客户端不能标记在线：
+              // 否则 /room 会显示假在线，IP 冲突检查也可能把 IP 判给已经不存在的连接。
+              clientInfo.online = false;
+              clientInfo.tcp_sender = null;
+              // 补离线时间并登记 ip_session，否则恢复出来的客户端永远不会被
+              // 24 小时离线清理逻辑删除（原来只在 leave() 时登记）。
+              if (!clientInfo.offline_timestamp) {
+                clientInfo.offline_timestamp = now;
+              }
+              restoredCache.insert_ip_session(
+                [token, virtualIp],
+                clientInfo.address
+              );
               // 如果客户端离线且有离线时间戳，检查是否超过24小时
               if (
                 !clientInfo.online &&
@@ -428,6 +449,44 @@ export class RelayRoom {
     }
     return null;
   }
+
+  // 判断是否是发往网关的 ICMP Echo Request（后面会按固定 12+20+8 布局改写）
+  isGatewayIcmpEchoRequest(data) {
+    const vntHeaderSize = 12;
+    const ipv4HeaderSize = 20;
+    const icmpHeaderSize = 8;
+
+    if (!data || data.length < vntHeaderSize + ipv4HeaderSize + icmpHeaderSize) {
+      return false;
+    }
+    // e 标志（0x80）置位说明数据体已加密，不能按明文解析内层 IP/ICMP
+    if ((data[0] & 0x80) !== 0) {
+      return false;
+    }
+
+    const ipOffset = vntHeaderSize;
+    const versionAndIhl = data[ipOffset];
+    if (((versionAndIhl >> 4) & 0x0f) !== 4) {
+      return false;
+    }
+    // handleGatewayPing 按固定 20 字节 IPv4 头改写，带选项的包直接跳过
+    const ihl = (versionAndIhl & 0x0f) * 4;
+    if (ihl !== ipv4HeaderSize) {
+      return false;
+    }
+    // IPv4 协议号 1 = ICMP
+    if (data[ipOffset + 9] !== 1) {
+      return false;
+    }
+
+    const icmpOffset = ipOffset + ihl;
+    if (icmpOffset + icmpHeaderSize > data.length) {
+      return false;
+    }
+    // ICMP type 8 = Echo Request，code 0
+    return data[icmpOffset] === 8 && data[icmpOffset + 1] === 0;
+  }
+
   async handleGatewayPing(clientId, uint8Data) {
     try {
       // logger.info(`开始处理客户端发来的ping包`);
@@ -952,6 +1011,12 @@ export class RelayRoom {
   }
 
   // 获取设备列表HTML
+  // 内嵌到 <script> 里的 JSON 需要转义 "<"：
+  // 设备名/日志内容来自客户端，含 "</script>" 时会截断脚本标签，形成存储型 XSS。
+  jsonForScript(value) {
+    return JSON.stringify(value ?? null).replace(/</g, "\\u003c");
+  }
+
   getDeviceListHTML(deviceList, onlineCount, offlineCount) {
     return `<!DOCTYPE html>  
 <html lang="zh-CN">  
@@ -1432,7 +1497,7 @@ export class RelayRoom {
         createApp({  
             data() {  
                 return {  
-                    devices: ${JSON.stringify(deviceList)},  
+                    devices: ${this.jsonForScript(deviceList)},
                     currentFilter: 'all',  
                     filters: [  
                         { label: '全部', value: 'all' },  
@@ -1813,7 +1878,7 @@ export class RelayRoom {
         createApp({  
             data() {  
                 return {  
-                    status: ${JSON.stringify(statusData)},  
+                    status: ${this.jsonForScript(statusData)},
                     latency: 0,  
                     testing: false,  
                     autoDetecting: true,  
@@ -2367,7 +2432,7 @@ export class RelayRoom {
         createApp({  
             data() {  
                 return {  
-                    logs: ${JSON.stringify(logData)},
+                    logs: ${this.jsonForScript(logData)},
                     showBackToTop: false,
                     showNotification: false,  
                     notificationType: '',  
@@ -2523,8 +2588,10 @@ export class RelayRoom {
     // logger.debug(`处理请求: ${url.pathname}`);
     // logger.info(`接收到客户端请求\n请求方法: ${request.method}\n请求路径: ${url.pathname}\n客户端IP: ${clientIp}\n用户代理: ${request.headers.get('User-Agent') || '未知'}\n来源页面: ${request.headers.get('Referer') || '无'}\n查询参数: ${JSON.stringify(Object.fromEntries(url.searchParams))}\n请求时间: ${new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })}\n内容类型: ${request.headers.get('Content-Type') || '无'}\n内容长度: ${request.headers.get('Content-Length') || '0'}\n请求协议: ${url.protocol}\n主机名: ${url.hostname}\n端口: ${url.port || '无'}`);
 
-    const wsPath = "/" + this.env.WS_PATH || "/vnt";
-    if (url.pathname === wsPath) {
+    // 与 worker.js 保持一致：允许 "vnt" 或 "/vnt"
+    const wsPath =
+      "/" + (this.env.WS_PATH || "vnt").replace(/^\/+/, "");
+    if (url.pathname === wsPath || url.pathname === wsPath + "/") {
       logger.info(`客户端IP: ${clientIp} 请求 VNT WebSocket 连接，开始处理`);
       return this.handleWebSocket(request, clientIp);
     }
@@ -2621,6 +2688,7 @@ export class RelayRoom {
     server.accept();
 
     const clientId = this.generateClientId(clientIp);
+    this.wsToClientId.set(server, clientId);
     const addr = this.parseClientAddress(request);
 
     // logger.info(`新的WebSocket连接: ${clientId} 来自 ${JSON.stringify(addr)}`);
@@ -2630,6 +2698,10 @@ export class RelayRoom {
       linkAddress: addr,
       serverCipher: null,
     });
+    // connectionInfos 以 clientId 为键，状态上报时需要用它反查
+    context.clientId = clientId;
+    // 用于关闭时判断这条连接是否已经被同设备的新连接取代
+    context.tcp_sender = server;
 
     this.contexts.set(clientId, context);
     this.connections.set(clientId, server);
@@ -2652,14 +2724,9 @@ export class RelayRoom {
       this.handleClose(clientId);
     });
 
-    // ping/pong 事件监听
-    server.addEventListener("ping", () => {
-      server.pong();
-    });
-
-    server.addEventListener("pong", () => {
-      this.updateLastActivity(clientId);
-    });
+    // Cloudflare Workers 的 WebSocket 只暴露 accept/send/close/message 等，
+    // 不支持 ping()/pong() 方法和 ping/pong 事件，服务端无法做 WS 层主动保活。
+    // VNT 客户端自身会发送控制层心跳，这里不再额外定时发包，避免浪费免费额度。
     // logger.debug(`WebSocket握手完成，返回101状态码`);
 
     return new Response(null, {
@@ -2712,10 +2779,12 @@ export class RelayRoom {
 
     // 从环境变量读取心跳检查间隔，默认30秒
     const heartbeatSeconds = parseInt(this.env.HEARTBEAT_INTERVAL || "30");
+    // Cloudflare Workers 不支持 WS ping/pong，无法由服务端主动保活；
+    // 这里只做低成本的 readyState 检查，长连接保活依赖 VNT 客户端自己的心跳，
+    // 避免额外的定时发包和 DO 唤醒消耗免费额度。
     const heartbeatMs = heartbeatSeconds * 1000;
     const heartbeatId = setInterval(() => {
       try {
-        // 只检查连接状态，不主动发送心跳包
         if (server.readyState !== WebSocket.OPEN) {
           // logger.debug(`连接 ${clientId} 已断开，清理资源`);
           this.handleClose(clientId);
@@ -2724,7 +2793,7 @@ export class RelayRoom {
         // logger.error(`心跳检查失败 ${clientId}:`, error);
         this.handleClose(clientId);
       }
-    }, heartbeatMs); // 每30秒检查一次连接状态
+    }, heartbeatMs);
 
     this.heartbeatTimers.set(clientId, heartbeatId);
     logger.info(
@@ -2787,14 +2856,10 @@ export class RelayRoom {
     const transport = data[2];
 
     const shouldForward =
-      // IPTURN 数据包（最常见）
-      (protocol === 4 && transport === 4) ||
-      // WGIpv4 数据包
-      (protocol === 4 && transport === 2) ||
-      // Ipv4Broadcast 数据包
-      (protocol === 4 && transport === 3) ||
-      // 注意：移除 IPTURN IPv4（ICMP ping）包
-      false;
+      protocol === PROTOCOL.IPTURN &&
+      (transport === IP_TURN_TRANSPORT_PROTOCOL.Ipv4 ||
+        transport === IP_TURN_TRANSPORT_PROTOCOL.WGIpv4 ||
+        transport === IP_TURN_TRANSPORT_PROTOCOL.Ipv4Broadcast);
 
     // logger.debug(`是否快速转发判断: 协议=${protocol}, 传输=${transport}, 结果=${shouldForward ? "允许" : "拒绝"}`);
     return shouldForward;
@@ -2815,58 +2880,6 @@ export class RelayRoom {
     return needsFullParsing;
   }
 
-  async relayPacket(sourceClientId, data, header) {
-    logger.debug(
-      `开始转发数据包从 ${sourceClientId} 到 ${this.packetHandler.formatIp(
-        header.destination
-      )}`
-    );
-
-    // 检查是否禁用中继
-    if (this.env.DISABLE_RELAY === "1") {
-      logger.warn("中继转发已禁用，丢弃数据包");
-      return;
-    }
-
-    // 获取源客户端的网络信息
-    const sourceContext = this.contexts.get(sourceClientId);
-    if (!sourceContext || !sourceContext.link_context) {
-      logger.error(`源客户端 ${sourceClientId} 上下文不存在`);
-      return;
-    }
-
-    // 查找同一网络中的所有在线客户端
-    const networkInfo = sourceContext.link_context.network_info;
-    const targetClient = networkInfo.clients.get(header.destination);
-
-    if (targetClient && targetClient.online) {
-      // 通过服务器中继到目标客户端
-      for (const [clientId, server] of this.connections) {
-        if (clientId === sourceClientId) continue;
-
-        const clientContext = this.contexts.get(clientId);
-        if (
-          clientContext &&
-          clientContext.link_context &&
-          clientContext.link_context.virtual_ip === header.destination
-        ) {
-          try {
-            server.send(data);
-            // logger.info(`数据包已转发到客户端 ${clientId}`);
-            break;
-          } catch (error) {
-            logger.error(`转发到客户端 ${clientId} 失败:`, error);
-          }
-        }
-      }
-    } else {
-      logger.warn(
-        `目标客户端 ${this.packetHandler.formatIp(
-          header.destination
-        )} 不在线或不存在`
-      );
-    }
-  }
   // 高性能消息处理
   async handleMessage(clientId, data) {
     try {
@@ -2881,18 +2894,32 @@ export class RelayRoom {
         return;
       }
 
+      // VNT 头固定 12 字节，短包直接丢弃，避免走异常路径刷错误日志
+      if (uint8Data.length < 12) {
+        return;
+      }
+
       // 更新活动时间
       this.updateLastActivity(clientId);
       const protocol = uint8Data[1];
       const transport = uint8Data[2];
 
-      // 检测传输协议4的ping包
-      if (protocol === 4 && transport === 4) {
+      // 处理 IPv4 数据包（transport=4）：只有目的地址是网关、且内层确实是
+      // ICMP Echo Request 时才按 ping 回复。否则正常转发/丢弃，避免把普通
+      // 发往网关的包（TCP/UDP/已加密包）错误改写成 ICMP 响应。
+      if (
+        protocol === PROTOCOL.IPTURN &&
+        transport === IP_TURN_TRANSPORT_PROTOCOL.Ipv4
+      ) {
         // logger.debug(`检测到传输协议4包，目标=${this.packetHandler.formatIp((uint8Data[8] << 24) | (uint8Data[9] << 16) | (uint8Data[10] << 8) | uint8Data[11])}`);
         const header = parseVNTHeaderFast(uint8Data);
         if (header && header.destination) {
           const gatewayIp = this.getGatewayIp(clientId);
-          if (header.destination === gatewayIp) {
+          if (
+            gatewayIp !== null &&
+            (header.destination >>> 0) === (gatewayIp >>> 0) &&
+            this.isGatewayIcmpEchoRequest(uint8Data)
+          ) {
             // logger.debug(`检测到ping网关（传输协议4），直接响应`);
             const response = await this.handleGatewayPing(clientId, uint8Data);
 
@@ -2954,8 +2981,6 @@ export class RelayRoom {
 
   // 快速转发路径
   async fastForward(clientId, data) {
-    // logger.info(`开始快速转发数据包，来源客户端: ${clientId}`);
-    
     // 递减 TTL（修复"丢弃过时包"问题）
     try {
       const uint8Data = data instanceof Uint8Array ? data : new Uint8Array(data);
@@ -2963,7 +2988,7 @@ export class RelayRoom {
       // 检查数据包长度
       if (uint8Data.length >= 4) {
         const ttlByte = uint8Data[3];
-        const currentTtl = ttlByte & 0x0F;  // 获取低4位（当前TTL）
+        const currentTtl = ttlByte & 0x0F; // 获取低4位（当前TTL）
 
         // 只有当 TTL > 0 时才转发
         if (currentTtl > 0) {
@@ -2984,24 +3009,180 @@ export class RelayRoom {
       // 如果TTL处理失败，仍然尝试转发原始数据
     }
 
-    let forwardedCount = 0;
+    // 只在本 token（虚拟网络）内部转发。
+    // 旧实现是把每个数据包广播给同一个 Durable Object 里的所有连接，
+    // 不同 token/不同用户的流量会互相污染：网络好的设备还能用，
+    // 网络差或连接多时会被无关流量占满，表现为“有的网络能连、有的不能”。
+    const sourceContext = this.contexts.get(clientId);
+    const sourceLink = sourceContext?.link_context;
+    const sourceGroup = sourceLink?.group;
+    const networkInfo = sourceLink?.network_info;
+    if (!sourceGroup || !networkInfo) {
+      // 未完成注册的客户端没有虚拟网络归属，直接丢弃，避免跨网泄漏
+      logger.debug(`快速转发丢弃：客户端 ${clientId} 尚未注册`);
+      return;
+    }
+
+    const header = parseVNTHeaderFast(data);
+    if (!header) {
+      return;
+    }
+
+    // 选择性广播（transport=201）不能原样转发：客户端对 201 包是 no-op，
+    // 必须解包出内层完整 IPv4 包，再按 transport=4 转发给其余客户端。
+    if (
+      header.transportProtocol === IP_TURN_TRANSPORT_PROTOCOL.Ipv4Broadcast
+    ) {
+      this.forwardSelectiveBroadcast(clientId, data, sourceGroup, networkInfo);
+      return;
+    }
+
+    const dest = header.destination >>> 0;
+    const broadcast =
+      (networkInfo.network | (~networkInfo.netmask & 0xffffffff)) >>> 0;
+    const isBroadcast = dest === 0xffffffff || dest === 0 || dest === broadcast;
+
+    if (isBroadcast) {
+      for (const [targetClientId, server] of this.connections) {
+        if (targetClientId === clientId) continue;
+
+        const targetContext = this.contexts.get(targetClientId);
+        if (
+          !targetContext?.link_context ||
+          targetContext.link_context.group !== sourceGroup
+        ) {
+          continue;
+        }
+
+        this.sendToConnection(targetClientId, server, data);
+      }
+      return;
+    }
+
+    // 单播：只在同一虚拟网络内按目标虚拟 IP 查找
+    const targetClientId = this.findClientIdByIp(sourceGroup, dest);
+    if (!targetClientId || targetClientId === clientId) {
+      return;
+    }
+
+    const targetServer = this.connections.get(targetClientId);
+    if (targetServer) {
+      this.sendToConnection(targetClientId, targetServer, data);
+    }
+  }
+
+  // 处理选择性广播（transport=201）。
+  // 客户端已有 P2P 连接时，会把“已经直发过的地址列表 + 原始完整 VNT 包”
+  // 打包发给服务端，结构：[地址数量(1)] + [排除地址(4*N)] + [原始 VNT 包]。
+  // 客户端收到 transport=201 会直接忽略，所以这里必须解包，用内层 transport=4 转发。
+  forwardSelectiveBroadcast(clientId, data, sourceGroup, networkInfo) {
+    // 服务端加密开启时数据体是密文，解析不了排除列表，直接丢弃避免错误转发
+    if ((data[0] & 0x80) !== 0) {
+      logger.debug(`选择性广播丢弃：客户端 ${clientId} 的数据体已加密`);
+      return;
+    }
+
+    const payloadOffset = 12;
+    if (data.length < payloadOffset + 1 + 12) {
+      return;
+    }
+
+    const addrCount = data[payloadOffset];
+    const innerOffset = payloadOffset + 1 + addrCount * 4;
+    if (innerOffset + 12 > data.length) {
+      return;
+    }
+
+    const excluded = new Set();
+    for (let i = 0; i < addrCount; i++) {
+      const offset = payloadOffset + 1 + i * 4;
+      excluded.add(
+        (((data[offset] << 24) |
+          (data[offset + 1] << 16) |
+          (data[offset + 2] << 8) |
+          data[offset + 3]) >>>
+          0)
+      );
+    }
+
+    const inner = data.subarray(innerOffset);
+    if (
+      inner[1] !== PROTOCOL.IPTURN ||
+      inner[2] !== IP_TURN_TRANSPORT_PROTOCOL.Ipv4 ||
+      (inner[0] & 0x80) !== 0
+    ) {
+      return;
+    }
+
+    // 只接受广播目标，防止客户端用 201 包装层把单播包群发给整个 token
+    const innerDest =
+      (((inner[8] << 24) |
+        (inner[9] << 16) |
+        (inner[10] << 8) |
+        inner[11]) >>>
+        0);
+    const networkBroadcast =
+      (networkInfo.network | (~networkInfo.netmask & 0xffffffff)) >>> 0;
+    if (
+      innerDest !== 0xffffffff &&
+      innerDest !== 0 &&
+      innerDest !== networkBroadcast
+    ) {
+      return;
+    }
+
+    const currentTtl = inner[3] & 0x0f;
+    if (currentTtl === 0) {
+      return;
+    }
+    inner[3] = (inner[3] & 0xf0) | ((currentTtl - 1) & 0x0f);
+
     for (const [targetClientId, server] of this.connections) {
       if (targetClientId === clientId) continue;
 
-      try {
-        if (server.readyState === WebSocket.OPEN) {
-          server.send(data);
-          forwardedCount++;
-          // logger.debug(`数据包已转发到客户端: ${targetClientId}`);
-        } else {
-          // logger.debug(`客户端 ${targetClientId} 连接未开启，跳过转发`);
-        }
-      } catch (error) {
-        logger.error(`转发到客户端 ${targetClientId} 失败:`, error);
+      const targetContext = this.contexts.get(targetClientId);
+      const link = targetContext?.link_context;
+      if (!link || link.group !== sourceGroup) continue;
+
+      // 这些地址已经由客户端自己通过 P2P 发过了，不再重复中继
+      if (excluded.has(link.virtual_ip >>> 0)) continue;
+
+      this.sendToConnection(targetClientId, server, inner);
+    }
+  }
+
+  // 按 token + 虚拟 IP 查找当前在线的连接 ID，避免依赖可能过期的 ClientInfo
+  findClientIdByIp(group, virtualIp) {
+    const target = virtualIp >>> 0;
+
+    // 同一设备重连时 clients 里的条目会被覆盖成最新连接，
+    // 优先用它反查 clientId，避免拿到旧 context 造成误转发。
+    const networkInfo = this.packetHandler?.cache?.networks?.get(group);
+    const clientInfo = networkInfo?.clients?.get(target);
+    if (clientInfo && clientInfo.online && clientInfo.tcp_sender) {
+      const clientId = this.wsToClientId?.get(clientInfo.tcp_sender);
+      if (clientId) {
+        return clientId;
       }
     }
 
-    // logger.info(`快速转发完成，成功转发到 ${forwardedCount} 个客户端`);
+    for (const [clientId, context] of this.contexts) {
+      const link = context.link_context;
+      if (link && link.group === group && (link.virtual_ip >>> 0) === target) {
+        return clientId;
+      }
+    }
+    return null;
+  }
+
+  sendToConnection(clientId, server, data) {
+    try {
+      if (server.readyState === WebSocket.OPEN) {
+        server.send(data);
+      }
+    } catch (error) {
+      logger.error(`转发到客户端 ${clientId} 失败:`, error);
+    }
   }
 
   // 完整解析路径（保持 VNT 兼容性）
@@ -3033,7 +3214,9 @@ export class RelayRoom {
       context,
       packet,
       addr,
-      clientId
+      // 这里必须传 WebSocket 对象：handler 里会把它存进 ClientInfo.tcp_sender，
+      // 后续单播转发需要调用 .send()，传 clientId 字符串会导致转发抛异常。
+      this.connections.get(clientId) || null
     );
 
     if (response) {
@@ -3043,115 +3226,6 @@ export class RelayRoom {
         // logger.debug(`响应包已发送给客户端: ${clientId}`);
       }
     }
-
-    // VNT 协议的广播逻辑
-    if (this.shouldBroadcast(packet)) {
-      // logger.info(`开始广播数据包，来源客户端: ${clientId}`);
-      await this.broadcastPacket(clientId, packet);
-    }
-  }
-
-  buildHandshakeResponse(clientId) {
-    const context = this.contexts.get(clientId);
-    // logger.debug(`构建客户端 ${clientId} 的握手响应`);
-    const response = {
-      // VNT 协议基础字段
-      version: "cloudflare", // 协议版本 [1](#26-0)
-      secret: false, // 是否启用加密 [2](#26-1)
-      public_key: new Uint8Array(0), // 服务器公钥 [3](#26-2)
-      key_finger: "", // 密钥指纹 [4](#26-3)
-
-      // P2P 扩展字段
-      p2p_targets: Array.from(this.p2p_connections.get(clientId) || []),
-      request_p2p_status: true, // 请求客户端报告 P2P 状态
-      server_p2p_support: true, // 服务器支持 P2P 智能判断
-    };
-    // logger.debug(`握手响应构建完成，P2P目标数量: ${p2pTargets.length}`);
-    return response;
-  }
-  // 基于头部的转发
-  async headerBasedForward(clientId, data, header) {
-    // logger.info(`开始基于头部的转发，来源客户端: ${clientId}`);
-
-    let forwardedCount = 0;
-    for (const [targetClientId, server] of this.connections) {
-      if (targetClientId === clientId) continue;
-
-      try {
-        if (server.readyState === WebSocket.OPEN) {
-          server.send(data);
-          forwardedCount++;
-          // logger.debug(`数据包已转发到客户端: ${targetClientId}`);
-        } else {
-          // logger.debug(`客户端 ${targetClientId} 连接未开启，跳过转发`);
-        }
-      } catch (error) {
-        logger.error(`头部转发到客户端 ${targetClientId} 失败:`, error);
-      }
-    }
-
-    // logger.info(`头部转发完成，成功转发到 ${forwardedCount} 个客户端`);
-  }
-
-  // VNT 协议广播判断
-  shouldBroadcast(packet) {
-    // logger.debug(`判断数据包是否需要广播，协议: ${packet.protocol}`);
-    // 保持原有的 VNT 广播逻辑
-    if (packet.protocol === PROTOCOL.SERVICE) {
-      // logger.debug(`SERVICE协议，不广播`);
-      return false;
-    }
-
-    if (packet.protocol === PROTOCOL.ERROR) {
-      // logger.debug(`ERROR协议，不广播`);
-      return false;
-    }
-    
-    // CONTROL协议由服务器直接处理，不广播
-    if (packet.protocol === PROTOCOL.CONTROL) {
-      // logger.debug(`CONTROL协议，不广播`);
-      return false;
-    }
-
-    // logger.debug(`协议 ${packet.protocol} 允许广播`);
-    return true;
-  }
-
-  async broadcastPacket(senderId, packet) {
-    const senderContext = this.contexts.get(senderId);
-
-    for (const [clientId, server] of this.connections) {
-      if (clientId === senderId) continue;
-
-      try {
-        if (this.shouldForward(senderContext, packet)) {
-          // logger.debug(`广播数据包从 ${senderId} 到 ${clientId}`);
-
-          const packetCopy = this.copyPacket(packet);
-          server.send(packetCopy.buffer());
-        }
-      } catch (error) {
-        logger.error(`广播到客户端 ${clientId} 失败:`, error);
-      }
-    }
-  }
-
-  copyPacket(originalPacket) {
-    try {
-      const buffer = originalPacket.buffer();
-      const copiedBuffer = new Uint8Array(buffer.length);
-      copiedBuffer.set(buffer);
-      return NetPacket.parse(copiedBuffer);
-    } catch (error) {
-      logger.error(`复制数据包失败:`, error);
-      return originalPacket;
-    }
-  }
-
-  shouldForward(context, packet) {
-    const shouldForward = packet.protocol !== PROTOCOL.SERVICE;
-    // logger.debug(`转发判断: 协议=${packet.protocol}, 结果=${shouldForward ? "允许转发" : "拒绝转发"}`);
-    return shouldForward;
   }
 
   handleClose(clientId) {
@@ -3162,7 +3236,10 @@ export class RelayRoom {
     if (context) {
       try {
         // 清理上下文（仅标记离线，不删除）
-        this.packetHandler.leave(context);
+        // leave 是 async，不 await 也要接住 rejection，避免未处理的 Promise 异常
+        Promise.resolve(this.packetHandler.leave(context)).catch((error) => {
+          logger.error(`清理 ${clientId} 上下文时出错:`, error);
+        });
       } catch (error) {
         logger.error(`清理 ${clientId} 上下文时出错:`, error);
       }
@@ -3184,6 +3261,9 @@ export class RelayRoom {
     if (this.connectionInfos) {
       this.connectionInfos.delete(clientId);
     }
+    // 清理该连接的 P2P 状态，避免 Map 长期累积
+    this.p2p_connections.delete(clientId);
+    this.connection_last_update.delete(clientId);
 
     // 如果没有活跃连接了，停止健康检查
     if (this.connections.size === 0 && this.healthCheckInterval) {

@@ -1,6 +1,6 @@
 // Cloudflare Worker entry for VNT WebSocket relay backed by Durable Object
 // Module syntax is required for Durable Objects.
-import { RelayRoom } from "./worker/relay_room";
+import { RelayRoom } from "./worker/relay_room.js";
 
 export { RelayRoom };
 
@@ -16,9 +16,14 @@ export default {
     // Durable Object 地理位置提示配置
     const options = env.LOCATION_HINT ? { locationHint: env.LOCATION_HINT } : {};
 
-    const wsPath = "/" + env.WS_PATH || "/vnt";
+    // WS_PATH 允许写成 "vnt" 或 "/vnt"，这里统一成带一个前导斜杠的形式
+    const wsPath =
+      "/" + (env.WS_PATH || "vnt").replace(/^\/+/, "");
     if (pathname === wsPath || pathname === wsPath + "/") {
-      if (request.headers.get("Upgrade") !== "websocket") {
+      // Upgrade 头的值按 RFC 7230 是大小写不敏感的 token，部分客户端/代理会发
+      // "WebSocket" 而不是全小写，严格比较会把正常握手拒成 400。
+      const upgrade = (request.headers.get("Upgrade") || "").toLowerCase();
+      if (upgrade !== "websocket") {
         return new Response("Expected WebSocket upgrade", { status: 400 });
       }
 

@@ -150,18 +150,17 @@ export function createRegistrationResponse(
   deviceInfoList,
   publicIp,
   publicPort,
-  broadcastIp
+  publicIpv6
 ) {
   const message = {
     virtual_ip: virtualIp || 0,
     virtual_gateway: gateway || 0,
     virtual_netmask: netmask || 0,
-    virtual_broadcast: broadcastIp || 0,
     epoch: epoch || 0,
     device_info_list: deviceInfoList || [],
     public_ip: publicIp || 0,
     public_port: publicPort || 0,
-    public_ipv6: new Uint8Array(0),
+    public_ipv6: publicIpv6 || new Uint8Array(0),
   };
   return encodeRegistrationResponse(message);
 }

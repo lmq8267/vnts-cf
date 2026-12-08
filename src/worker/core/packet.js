@@ -155,7 +155,9 @@ export class NetPacket {
   }
 
   is_encrypt() {
-    return (this.flags & 0x01) !== 0;
+    // VNT 头第 0 字节：e(0x80) s(0x40) x(0x20) u(0x10) version(0x0f)
+    // flags 保存的是高 4 位，加密位是 0x08；原来写成 0x01 实际检查的是 0x10（未使用位）。
+    return (this.flags & 0x08) !== 0;
   }
 
   is_gateway() {

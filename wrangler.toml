@@ -33,6 +33,12 @@ HEALTH_CHECK_INTERVAL = "3600"
 # 每分钟请求限制（/room 和 /test 端点）  
 RATE_LIMIT_PER_MINUTE = "30"
 
+# 设备列表下发模式：all=下发同 token 所有设备（默认）；gateway=只下发网关
+# 客户端会对列表里每个在线设备每 3 秒发一次心跳，N 个设备会产生 O(N²) 条中继消息。
+# 纯中继且设备较多时设为 gateway，可大幅降低 Durable Object 请求数和免费额度消耗；
+# 代价是客户端上看不到其他设备列表，P2P 本来也不可用，不影响中继通信。
+PEER_LIST_MODE = "all"
+
 # 缓存保存间隔（秒），用于 Alarm 定时保存组网token数据到storage，防止重新部署丢失
 CACHE_SAVE_INTERVAL = "3600"
 
