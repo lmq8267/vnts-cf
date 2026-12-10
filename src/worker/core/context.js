@@ -155,6 +155,9 @@ export class VntContext {
     this.link_context = options.linkContext || null;
     this.server_cipher = options.serverCipher || null;
     this.link_address = options.linkAddress || null;
+    // 客户端接入时的地理位置（国家/省/城市/接入机房），只在本次连接内使用；
+    // 注册时写入 ClientInfo 后会随设备列表持久化，重连时重新采集。
+    this.geo = options.geo || null;
   }
 
   /**
@@ -346,6 +349,8 @@ export class ClientInfo {
     this.device_id = options.device_id || "";
     this.name = options.name || "";
     this.version = options.version || "";
+    // 客户端接入地区，来源是 Worker 入口复制的 request.cf；旧缓存里没有该字段时为 null
+    this.geo = options.geo || null;
     this.wireguard = options.wireguard || null;
     this.online = options.online || false;
     this.address = options.address || { ip: "0.0.0.0", port: 0 };
@@ -367,6 +372,7 @@ export class ClientInfo {
       device_id: this.device_id,
       name: this.name,
       version: this.version,
+      geo: this.geo,
       wireguard: this.wireguard,
       online: this.online,
       address: this.address,
@@ -393,6 +399,7 @@ export class ClientInfo {
       device_id: data.device_id,
       name: data.name,
       version: data.version,
+      geo: data.geo || null,
       wireguard: data.wireguard,
       online: data.online,
       address: data.address,

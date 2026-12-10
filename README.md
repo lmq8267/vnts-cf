@@ -47,9 +47,13 @@ vnt客户端采用 `-s ws://ip:29872/vnt` 连接
 
 **测试服务是否正常 `http://域名/test`**
 
+页面会显示 `DO机房位置`，来源是 DO 内部访问 `cloudflare.com/cdn-cgi/trace` 得到的出口机房（如 `HKG`），可作为 `LOCATION_HINT` 是否生效的近似参考；它不是 Cloudflare 官方的 DO 位置查询接口。
+
 <img width="547" height="478" alt="图片" src="https://github.com/user-attachments/assets/559db0f5-8683-45ba-ab78-8c9cc562dc8f" />
 
 **查看设备连接状态 `http://域名/room`**
+
+设备列表新增 `接入机房` 列：客户端行显示客户端连接的 Cloudflare 边缘机房（如 `HKG`），网关行显示服务端 DO 的出口机房；鼠标悬停可看完整的出口 IP 地区（如 `中国 · Guangdong · Shenzhen`）。它不是客户端真实所在地，走代理或 VPN 时只代表出口 IP 的地区。
 
 <img width="1227" height="338" alt="图片" src="https://github.com/user-attachments/assets/7ee7e4b6-9622-4ed0-98bb-d90e5fd5778c" />
 

@@ -48,7 +48,20 @@ LOG_LEVEL = "info"
 # 日志存储密码，不为空时启用日志存储功能 /log ，开启后会消耗durable_objects免费额度，谨慎开启  
 LOG_PASSWORD = ""
 
-# Durable Object 地理位置提示，优化延迟（apac=亚太 weur=西欧 enam=北美东部 wnam=北美西部等）
+# Durable Object 地理位置提示（locationHint），只是尽力而为，不保证一定落在指定区域。
+# 可选值及中文名：
+#   wnam     北美西部
+#   enam     北美东部
+#   weur     西欧
+#   eeur     东欧
+#   apac     亚太（一般场景优先用这个）
+#   apac-ne  亚太东北部（apac 的较窄子区域）
+#   apac-se  亚太东南部（apac 的较窄子区域）
+#   oc       大洋洲
+#   sam      南美洲（当前不会在南美生成，会落到北美东部等邻近区域）
+#   afr      非洲（当前不会在非洲生成，会落到邻近区域）
+#   me       中东（当前不会在中东生成，会落到邻近区域）
+# 注意：只有该 DO 第一次创建时生效，已创建的 DO 改这里不会迁移；不设置则由 Cloudflare 自动选择。
 LOCATION_HINT = "apac"
   
 [[durable_objects.bindings]]

@@ -1128,6 +1128,8 @@ export class PacketHandler {
         device_id: registrationReq.device_id,
         name: registrationReq.name,
         version: registrationReq.version,
+        // 地区在 WebSocket 握手时采集，注册时写入设备记录，供 /room 展示
+        geo: context.geo || null,
         online: true,
         address: addr,
         clientSecret: registrationReq.client_secret || false,

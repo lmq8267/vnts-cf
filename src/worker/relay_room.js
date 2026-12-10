@@ -9,6 +9,12 @@ import {
 import { parseVNTHeaderFast } from "./utils/fast_parser.js";
 import { logger, setPendingStorage } from "./core/logger.js";
 
+// 地区名称缓存，避免每次渲染都重复创建 Intl.DisplayNames
+const REGION_NAME_CACHE = new Map();
+const REGION_EN_NAME_CACHE = new Map();
+// 港澳台按中文习惯显示，不采用 Intl 的默认译名
+const SPECIAL_REGION_NAMES = { HK: "中国香港", MO: "中国澳门", TW: "中国台湾" };
+
 export class RelayRoom {
   constructor(state, env) {
     this.state = state;
@@ -31,6 +37,11 @@ export class RelayRoom {
 
     // 添加启动时间
     this.startTime = null;
+
+    // DO 机房位置探测缓存。/test 页面默认每 5 秒自动检测一次延迟，
+    // 不缓存的话每次都会从 DO 往 trace 端点发一次子请求。
+    this.doLocationCache = null;
+    this.doLocationCacheTime = 0;
 
     // 心跳管理
     this.heartbeatTimers = new Map();
@@ -119,6 +130,142 @@ export class RelayRoom {
       headers["x-forwarded-for"] ||
       "unknown"
     );
+  }
+
+  // 从 Worker 入口写入的 x-cf-* 请求头读取客户端地区；没有数据时返回 null
+  getClientGeo(request) {
+    const read = (name) => {
+      const raw = request.headers.get(name) || "";
+      if (!raw) return "";
+      try {
+        // worker.js 写入时做过 encodeURIComponent，这里需要还原
+        return decodeURIComponent(raw).trim();
+      } catch (error) {
+        return raw.trim();
+      }
+    };
+    const geo = {
+      country: read("x-cf-country"),
+      region: read("x-cf-region"),
+      city: read("x-cf-city"),
+      colo: read("x-cf-colo"),
+    };
+    // 兜底：部分运行时会把 request.cf 一起带进 DO；正常情况下以入口复制的头为准
+    if (!geo.country && !geo.region && !geo.city && !geo.colo && request.cf) {
+      geo.country = request.cf.country || "";
+      geo.region = request.cf.region || "";
+      geo.city = request.cf.city || "";
+      geo.colo = request.cf.colo || "";
+    }
+    if (!geo.country && !geo.region && !geo.city && !geo.colo) return null;
+    // 限制长度，避免异常请求头把持久化的设备记录撑大
+    return {
+      country: geo.country.slice(0, 8),
+      region: geo.region.slice(0, 64),
+      city: geo.city.slice(0, 64),
+      colo: geo.colo.slice(0, 8),
+    };
+  }
+
+  // 国家代码转中文名；运行时不支持 Intl.DisplayNames 时退回国家代码本身
+  countryName(code) {
+    if (!code) return "";
+    const key = String(code).toUpperCase();
+    if (SPECIAL_REGION_NAMES[key]) return SPECIAL_REGION_NAMES[key];
+    if (REGION_NAME_CACHE.has(key)) return REGION_NAME_CACHE.get(key);
+    let name = key;
+    try {
+      if (typeof Intl !== "undefined" && typeof Intl.DisplayNames === "function") {
+        name = new Intl.DisplayNames(["zh-CN"], { type: "region" }).of(key) || key;
+      }
+    } catch (error) {
+      // 忽略 Intl 不可用的情况，直接用国家代码
+    }
+    REGION_NAME_CACHE.set(key, name);
+    return name;
+  }
+
+  // 国家代码转英文名，用来判断城市名是否和国名重复（如 Singapore）
+  countryNameEn(code) {
+    if (!code) return "";
+    const key = String(code).toUpperCase();
+    if (REGION_EN_NAME_CACHE.has(key)) return REGION_EN_NAME_CACHE.get(key);
+    let name = key;
+    try {
+      if (typeof Intl !== "undefined" && typeof Intl.DisplayNames === "function") {
+        name = new Intl.DisplayNames(["en"], { type: "region" }).of(key) || key;
+      }
+    } catch (error) {
+      // 忽略 Intl 不可用的情况，直接用国家代码
+    }
+    REGION_EN_NAME_CACHE.set(key, name);
+    return name;
+  }
+
+  // 页面展示格式：中国 · Guangdong · Shenzhen (HKG)
+  formatClientGeo(geo) {
+    if (!geo) return "-";
+    const country = geo.country ? String(geo.country) : "";
+    const region = geo.region ? String(geo.region) : "";
+    const city = geo.city ? String(geo.city) : "";
+    const colo = geo.colo ? String(geo.colo) : "";
+    if (!country && !region && !city && !colo) return "-";
+    const parts = [];
+    if (country) parts.push(this.countryName(country));
+    // region 和 city 相同是常见情况（如新加坡），避免重复显示
+    if (region && region !== city) parts.push(region);
+    // 城市名和英文国名相同时也省略，例如香港、新加坡
+    const enCountry = country ? this.countryNameEn(country) : "";
+    if (city && city !== region && city.toLowerCase() !== enCountry.toLowerCase()) {
+      parts.push(city);
+    }
+    const text = parts.join(" · ");
+    if (colo) return text ? `${text} (${colo})` : colo;
+    return text || "-";
+  }
+
+  // 列表里只显示接入机房代码，避免用户把“地区”误认为客户端的真实所在地；
+  // 完整的出口 IP 地区放到单元格 title 里，鼠标悬停可看。
+  formatClientColo(geo) {
+    return geo && geo.colo ? String(geo.colo) : "-";
+  }
+
+  // DO 机房展示格式：中国 · HKG
+  formatDoLocation(location) {
+    if (!location) return "探测失败";
+    const country = location.loc ? this.countryName(location.loc) : "";
+    const colo = location.colo ? String(location.colo) : "";
+    return [country, colo].filter(Boolean).join(" · ") || "未知";
+  }
+
+  // 从 DO 内部探测实际出口机房，近似代表 DO 所在机房。子请求不计入请求额度，
+  // 但 /test 默认每 5 秒自动检测一次，所以这里缓存 10 分钟，避免频繁探测。
+  async getDoLocation() {
+    const now = Date.now();
+    if (this.doLocationCacheTime && now - this.doLocationCacheTime < 10 * 60 * 1000) {
+      return this.doLocationCache;
+    }
+    try {
+      const signal =
+        typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+          ? AbortSignal.timeout(3000)
+          : undefined;
+      const response = await fetch("https://cloudflare.com/cdn-cgi/trace", { signal });
+      const text = await response.text();
+      const trace = {};
+      for (const line of text.split("\n")) {
+        const idx = line.indexOf("=");
+        if (idx <= 0) continue;
+        const key = line.slice(0, idx);
+        if (key === "colo" || key === "loc") trace[key] = line.slice(idx + 1).trim();
+      }
+      this.doLocationCache = trace.colo ? { colo: trace.colo, loc: trace.loc || "" } : null;
+    } catch (error) {
+      logger.warn(`DO 机房位置探测失败: ${error.message}`);
+      this.doLocationCache = null;
+    }
+    this.doLocationCacheTime = now;
+    return this.doLocationCache;
   }
 
   async init() {
@@ -680,6 +827,9 @@ export class RelayRoom {
         );
       }
 
+      // 网关行同时显示 DO 实际出口机房（近似 DO 所在地）
+      const doLocation = await this.getDoLocation();
+
       // 构建设备列表（类似vnt客户端list格式）
       const deviceList = [];
 
@@ -688,6 +838,10 @@ export class RelayRoom {
         名称: this.env.GATEWAY_NAME || "服务器",
         虚拟IP: this.packetHandler.formatIp(gatewayIp),
         状态: "在线",
+        接入机房: doLocation && doLocation.colo ? doLocation.colo : "-",
+        机房说明: doLocation
+          ? `服务端 DO 出口机房：${this.formatDoLocation(doLocation)}`
+          : "服务端 DO 机房探测失败",
         类型: "网关",
         版本: "网关",
         NAT类型: "-",
@@ -740,6 +894,10 @@ export class RelayRoom {
             名称: client.name,
             虚拟IP: this.packetHandler.formatIp(virtualIp),
             状态: client.online ? "在线" : "离线",
+            接入机房: this.formatClientColo(client.geo),
+            机房说明: client.geo
+              ? `客户端出口 IP 地区：${this.formatClientGeo(client.geo)}`
+              : "客户端地区未知",
             NAT类型: natType,
             设备ID: client.device_id,
             版本: client.version,
@@ -1121,10 +1279,19 @@ export class RelayRoom {
             transform: translateY(-1px);  
         }  
           
-        .table-container {  
-            overflow-x: auto;  
-            border-radius: 10px;  
-            box-shadow: 0 2px 10px rgba(0, 0, 0, 0.05);  
+        .table-container {
+            overflow-x: auto;
+            border-radius: 10px;
+            box-shadow: 0 2px 10px rgba(0, 0, 0, 0.05);
+        }
+
+        .table-hint {
+            margin-top: 10px;
+            padding: 0 4px;
+            font-size: 12px;
+            line-height: 1.6;
+            color: #888;
+            text-align: left;
         }  
           
         table {  
@@ -1430,8 +1597,9 @@ export class RelayRoom {
         			 </th>
                                 <th>主机名</th>  
                                 <th>版本</th>  
-                                <th>状态</th>  
-                                <th>NAT类型</th>  
+                                <th>状态</th>
+                                <th title="客户端行显示客户端连接的 Cloudflare 边缘机房；网关行显示服务端 DO 的出口机房">接入机房</th>
+                                <th>NAT类型</th>
                                 <th>设备ID</th>  
                                 <th>加密</th>  
                                 <th>上传流量</th>  
@@ -1454,9 +1622,10 @@ export class RelayRoom {
                                 <td>  
                                     <span :class="['status-badge', device.状态 === '在线' ? 'status-online' : 'status-offline']">  
                                         {{ device.状态 }}  
-                                    </span>  
-                                </td>  
-                                <td>{{ device.NAT类型 || '-' }}</td>  
+                                    </span>
+                                </td>
+                                <td :title="device.机房说明 || ''">{{ device.接入机房 || '-' }}</td>
+                                <td>{{ device.NAT类型 || '-' }}</td>
                                 <td>{{ device.设备ID }}</td>  
                                 <td>{{ device.加密 }}</td>  
                                 <td>{{ device.上传 }}</td>  
@@ -1464,10 +1633,14 @@ export class RelayRoom {
                                 <td>{{ device.上线时间 }}</td> 
                             </tr>  
                         </tbody>  
-                    </table>  
-                </div>  
-                  
-                <div class="pagination">  
+                    </table>
+                </div>
+
+                <div class="table-hint">
+                    提示：客户端行的“接入机房”是客户端连接的 Cloudflare 边缘节点，按出口 IP 推断，不等同于客户端真实位置；网关行显示服务端 DO 的出口机房。
+                </div>
+
+                <div class="pagination">
                     <div class="page-controls">  
                         <button class="page-btn" @click="prevPage" :disabled="currentPage === 1">上一页</button>  
                         <span>第 {{ currentPage }} 页，共 {{ totalPages }} 页</span>  
@@ -1854,12 +2027,17 @@ export class RelayRoom {
                 <span class="status-value">{{ status.Token使用数 }}</span>  
             </div>  
               
-            <div class="status-item">  
-                <span class="status-label">客户端在线数：</span>  
-                <span class="status-value">{{ status.客户端在线数 }}</span>  
-            </div>  
-              
-            <div class="latency-display" :class="latencyClass">  
+            <div class="status-item">
+                <span class="status-label">客户端在线数：</span>
+                <span class="status-value">{{ status.客户端在线数 }}</span>
+            </div>
+
+            <div class="status-item">
+                <span class="status-label">DO机房位置：</span>
+                <span class="status-value">{{ status.DO机房位置 }}</span>
+            </div>
+
+            <div class="latency-display" :class="latencyClass">
                 <div class="latency-value">{{ latency }}ms</div>  
                 <div class="latency-label">{{ latencyText }}</div>  
             </div>  
@@ -2631,12 +2809,14 @@ export class RelayRoom {
         }
       }
       const connectionCount = this.connections.size;
+      const doLocation = await this.getDoLocation();
       const status = {
         WebSocket服务: "正常",
         启动时间: this.getStartTimeBeijing(),
         已运行: this.getRunningDuration(),
         支持协议: "VNT WebSocket",
         服务状态: connectionCount >= 0 ? "可用" : "异常",
+        DO机房位置: this.formatDoLocation(doLocation),
         Token使用数: networkCount,
         客户端在线数: totalOnlineClients,
       };
@@ -2697,6 +2877,8 @@ export class RelayRoom {
     const context = new VntContext({
       linkAddress: addr,
       serverCipher: null,
+      // Worker 入口已把 request.cf 复制到 x-cf-* 请求头
+      geo: this.getClientGeo(request),
     });
     // connectionInfos 以 clientId 为键，状态上报时需要用它反查
     context.clientId = clientId;
