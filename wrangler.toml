@@ -1,7 +1,16 @@
 name = "vnts-cf"
 main = "src/worker.js"
 compatibility_date = "2023-10-30"
-  
+# 预览URL
+workers_dev = false
+preview_urls = false
+
+# CF Worker 日志
+[observability]
+enabled = false
+invocation_logs = false
+persist = false
+
 [vars]
 # 连接后缀：防止别人连接使用输入正确的后缀才能连接 ，用法 -s wss://域名/后缀
 WS_PATH = "vnt"
